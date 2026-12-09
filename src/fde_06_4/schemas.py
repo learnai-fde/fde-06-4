@@ -47,7 +47,7 @@ class PilotOutcomeSummary(StrictModel):
     p95_latency_ms: float
     weekly_active_adoption_rate: float
     horizon_net_benefit_usd: Decimal
-    payback_month: int | None = Field(default=None, ge=1)
+    payback_month: int | None = Field(default=None, ge=1, le=12)
     known_limitations: list[str] = Field(min_length=1)
 
     @field_validator("program_name")
@@ -105,7 +105,8 @@ class OwnershipResponsibility(StrictModel):
 
     @model_validator(mode="after")
     def validate_distinct_owners(self) -> "OwnershipResponsibility":
-        if self.primary_owner.casefold() == self.backup_owner.casefold():
+        normalize = lambda name: " ".join(name.split()).casefold()
+        if normalize(self.primary_owner) == normalize(self.backup_owner):
             raise ValueError("primary_owner and backup_owner must be distinct people")
         return self
 
@@ -115,6 +116,7 @@ class IterationMilestone(StrictModel):
 
     milestone_id: str = Field(min_length=1)
     horizon_days: IterationHorizon
+    responsibility_domain: OwnershipDomain
     title: str = Field(min_length=1)
     owner: str = Field(min_length=1)
     exit_criteria: str = Field(min_length=1)
@@ -122,51 +124,82 @@ class IterationMilestone(StrictModel):
     @field_validator("milestone_id", "title", "owner", "exit_criteria")
     @classmethod
     def validate_fields(cls, value: str, info) -> str:
-        return _non_blank(value, info.field_name)
+        cleaned = _non_blank(value, info.field_name)
+        return " ".join(cleaned.split()) if info.field_name == "milestone_id" else cleaned
 
 
 class HandoffSignOffInput(StrictModel):
-    """Complete executive readout, ownership matrix, iteration plan, and stakeholder sign-offs."""
+    """Handoff input; signatory-name fields store self-reported names, not verified signatures or approvals."""
 
     outcomes: PilotOutcomeSummary
     ownership: list[OwnershipResponsibility] = Field(min_length=1)
     iteration_plan: list[IterationMilestone] = Field(min_length=1)
-    engineering_lead_signed_by: str | None = None
-    operations_lead_signed_by: str | None = None
-    executive_sponsor_signed_by: str | None = None
-    signed_at: datetime | None = None
+    engineering_lead_signatory_name: str | None = None
+    operations_lead_signatory_name: str | None = None
+    executive_sponsor_signatory_name: str | None = None
+    signatory_recorded_at: datetime | None = None
 
     @field_validator(
-        "engineering_lead_signed_by",
-        "operations_lead_signed_by",
-        "executive_sponsor_signed_by",
+        "engineering_lead_signatory_name",
+        "operations_lead_signatory_name",
+        "executive_sponsor_signatory_name",
     )
     @classmethod
     def validate_signers(cls, value: str | None, info) -> str | None:
         return None if value is None else _non_blank(value, info.field_name)
 
-    @field_validator("signed_at")
+    @field_validator("signatory_recorded_at")
     @classmethod
-    def validate_signed_at(cls, value: datetime | None) -> datetime | None:
+    def validate_signatory_recorded_at(cls, value: datetime | None) -> datetime | None:
         if value is not None and (value.tzinfo is None or value.utcoffset() is None):
-            raise ValueError("signed_at must be timezone-aware")
+            raise ValueError("signatory_recorded_at must be timezone-aware")
         return value
 
 
 class ExecutiveHandoffReport(StrictModel):
-    """Final handoff readiness decision and itemized blockers."""
+    """Offline completeness result; readiness_complete is not approval, acceptance, or production authorization."""
 
     program_name: str = Field(min_length=1)
-    handoff_approved: bool
+    readiness_complete: bool
     covered_domain_count: int = Field(ge=0)
     required_domain_count: int = Field(ge=1)
     covered_horizons: list[int] = Field(default_factory=list)
     blockers: list[str] = Field(default_factory=list)
 
+    @field_validator("program_name")
+    @classmethod
+    def validate_report_program_name(cls, value: str) -> str:
+        return _non_blank(value, "program_name")
+
+    @field_validator("covered_horizons")
+    @classmethod
+    def validate_covered_horizons(cls, values: list[int]) -> list[int]:
+        allowed = {30, 60, 90}
+        if len(values) != len(set(values)):
+            raise ValueError("covered_horizons must not contain duplicates")
+        if not set(values).issubset(allowed):
+            raise ValueError("covered_horizons may contain only 30, 60, and 90")
+        return sorted(values)
+
+    @field_validator("blockers")
+    @classmethod
+    def validate_blockers(cls, values: list[str]) -> list[str]:
+        return [_non_blank(item, "blockers") for item in values]
+
     @model_validator(mode="after")
     def validate_consistency(self) -> "ExecutiveHandoffReport":
-        if self.handoff_approved and self.blockers:
-            raise ValueError("approved handoff report cannot list blockers")
-        if not self.handoff_approved and not self.blockers:
-            raise ValueError("unapproved handoff report must list at least one blocker")
+        if self.required_domain_count != 5:
+            raise ValueError("required_domain_count must be exactly 5 for this handoff model")
+        if self.covered_domain_count > self.required_domain_count:
+            raise ValueError("covered_domain_count cannot exceed required_domain_count")
+        complete = (
+            self.covered_domain_count == self.required_domain_count
+            and self.covered_horizons == [30, 60, 90]
+        )
+        if self.readiness_complete and self.blockers:
+            raise ValueError("complete readiness report cannot list blockers")
+        if self.readiness_complete and not complete:
+            raise ValueError("complete readiness report requires complete domain and horizon coverage")
+        if not self.readiness_complete and not self.blockers:
+            raise ValueError("uncomplete readiness report must list at least one blocker")
         return self
